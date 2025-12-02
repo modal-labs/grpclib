@@ -8,7 +8,7 @@ import ipaddress
 
 from types import TracebackType
 from typing import Generic, Optional, Union, Type, List, Sequence, Any, cast
-from typing import Dict, Tuple, TYPE_CHECKING
+from typing import Dict, Tuple, Mapping, TYPE_CHECKING
 
 try:
     import ssl as _ssl
@@ -32,6 +32,15 @@ from .exceptions import GRPCError, ProtocolError, StreamTerminatedError
 from .encoding.base import GRPC_CONTENT_TYPE, CodecBase, StatusDetailsCodecBase
 from .encoding.proto import ProtoCodec, ProtoStatusDetailsCodec
 from .encoding.proto import _googleapis_available
+from .compression import (
+    CompressorBase,
+    CompressionLike,
+    normalize_compression,
+    normalize_compression_names,
+    compression_header,
+    get_registered_compressor,
+    IDENTITY,
+)
 
 from ._registry import channels as _channels
 
@@ -139,6 +148,11 @@ class Stream(StreamIterator[_RecvType], Generic[_SendType, _RecvType]):
         status_details_codec: Optional[StatusDetailsCodecBase],
         dispatch: _DispatchChannelEvents,
         deadline: Optional[Deadline] = None,
+        request_compressor: Optional[CompressorBase] = None,
+        accept_encoding_header: Optional[str] = None,
+        inbound_compressors: Optional[
+            Mapping[str, Optional[CompressorBase]]
+        ] = None,
     ) -> None:
         self._channel = channel
         self._method_name = method_name
@@ -150,6 +164,15 @@ class Stream(StreamIterator[_RecvType], Generic[_SendType, _RecvType]):
         self._status_details_codec = status_details_codec
         self._dispatch = dispatch
         self._deadline = deadline
+        self._request_compressor = request_compressor
+        self._accept_encoding_header = accept_encoding_header
+        if inbound_compressors is None:
+            self._inbound_compressors: Mapping[
+                str, Optional[CompressorBase]
+            ] = {IDENTITY: None}
+        else:
+            self._inbound_compressors = inbound_compressors
+        self._response_compressor: Optional[CompressorBase] = None
 
     async def send_request(self, *, end: bool = False) -> None:
         """Coroutine to send request headers with metadata to the server.
@@ -196,6 +219,16 @@ class Stream(StreamIterator[_RecvType], Generic[_SendType, _RecvType]):
                 ('content-type', content_type),
                 ('user-agent', USER_AGENT),
             ))
+            if self._request_compressor is not None:
+                headers.append((
+                    'grpc-encoding',
+                    self._request_compressor.__grpc_encoding__,
+                ))
+            if self._accept_encoding_header is not None:
+                headers.append((
+                    'grpc-accept-encoding',
+                    self._accept_encoding_header,
+                ))
             metadata, = await self._dispatch.send_request(
                 self._metadata,
                 method_name=self._method_name,
@@ -254,7 +287,9 @@ class Stream(StreamIterator[_RecvType], Generic[_SendType, _RecvType]):
         with self._wrapper:
             message, = await self._dispatch.send_message(message)
             await send_message(self._stream, self._codec, message,
-                               self._send_type, end=end_stream)
+                               self._send_type,
+                               compressor=self._request_compressor,
+                               end=end_stream)
             self._send_message_done = True
             self._messages_sent += 1
             self._stream.connection.messages_sent += 1
@@ -371,6 +406,9 @@ class Stream(StreamIterator[_RecvType], Generic[_SendType, _RecvType]):
             headers_map = dict(headers)
             self._raise_for_status(headers_map)
             self._raise_for_content_type(headers_map)
+            self._response_compressor = self._resolve_inbound_compressor(
+                headers_map.get('grpc-encoding')
+            )
             if 'grpc-status' in headers_map:  # trailers-only response
                 self._trailers_only = True
 
@@ -427,7 +465,8 @@ class Stream(StreamIterator[_RecvType], Generic[_SendType, _RecvType]):
 
         with self._wrapper:
             message = await recv_message(self._stream, self._codec,
-                                         self._recv_type)
+                                         self._recv_type,
+                                         compressor=self._response_compressor)
             if message is not None:
                 message, = await self._dispatch.recv_message(message)
                 self._messages_received += 1
@@ -622,6 +661,8 @@ class Channel:
         path: Optional[str] = None,
         codec: Optional[CodecBase] = None,
         status_details_codec: Optional[StatusDetailsCodecBase] = None,
+        compression: Optional[CompressionLike] = None,
+        accept_encoding: Optional[Sequence[CompressionLike]] = None,
         ssl: Union[
             None, bool, "_ssl.SSLContext", "_ssl.DefaultVerifyPaths"
         ] = None,
@@ -644,6 +685,13 @@ class Channel:
         :param status_details_codec: instance of a status details codec to
             decode error details in a trailing metadata, if omitted
             ``ProtoStatusDetailsCodec`` is used by default
+
+        :param compression: preferred compression algorithm for outbound
+            messages, e.g. ``"gzip"``.
+
+        :param accept_encoding: sequence of compression algorithms that this
+            channel is able to decompress in server responses. ``identity`` is
+            always implied.
 
         :param ssl: ``True`` or :py:class:`~python:ssl.SSLContext` object or
             ``ssl.DefaultVerifyPaths`` object; if ``True``, default SSL context
@@ -671,6 +719,18 @@ class Channel:
             codec = ProtoCodec()
             if status_details_codec is None and _googleapis_available():
                 status_details_codec = ProtoStatusDetailsCodec()
+
+        self._compression = normalize_compression(compression)
+        accept_names = normalize_compression_names(accept_encoding)
+        self._accept_encoding_header = compression_header(accept_names)
+        self._inbound_compressors: Dict[
+            str, Optional[CompressorBase]
+        ] = {}
+        for name in accept_names:
+            if name == IDENTITY:
+                self._inbound_compressors[name] = None
+            else:
+                self._inbound_compressors[name] = get_registered_compressor(name)
 
         if loop:
             warnings.warn("The loop argument is deprecated and scheduled "
@@ -709,6 +769,20 @@ class Channel:
 
     def _protocol_factory(self) -> H2Protocol:
         return H2Protocol(Handler(), self._config, self._h2_config)
+
+    def _resolve_inbound_compressor(
+        self,
+        encoding: Optional[str],
+    ) -> Optional[CompressorBase]:
+        value = encoding or IDENTITY
+        name = value.lower()
+        try:
+            return self._inbound_compressors[name]
+        except KeyError as err:
+            raise GRPCError(
+                Status.UNIMPLEMENTED,
+                'Unsupported grpc-encoding: {!r}'.format(value),
+            ) from err
 
     async def _create_connection(self) -> H2Protocol:
         if self._path is not None:
@@ -809,7 +883,10 @@ class Channel:
         return Stream(self, name, metadata, cardinality,
                       request_type, reply_type, codec=self._codec,
                       status_details_codec=self._status_details_codec,
-                      dispatch=self.__dispatch__, deadline=deadline)
+                      dispatch=self.__dispatch__, deadline=deadline,
+                      request_compressor=self._compression,
+                      accept_encoding_header=self._accept_encoding_header,
+                      inbound_compressors=self._inbound_compressors)
 
     def close(self) -> None:
         """Closes connection to the server.

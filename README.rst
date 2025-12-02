@@ -77,6 +77,22 @@ Server
   if __name__ == '__main__':
       asyncio.run(main())
 
+Compression
+~~~~~~~~~~~
+
+grpclib optionally compresses request and response payloads using gzip. Client
+applications can enable compression for outbound messages by passing
+``compression='gzip'`` to :class:`grpclib.client.Channel`. The channel will also
+advertise supported response encodings via the ``grpc-accept-encoding`` header;
+customise this list with the ``accept_encoding`` parameter (``identity`` is
+always allowed).
+
+Servers decode gzip-compressed requests automatically (``accept_encoding``
+defaults to ``['identity', 'gzip']``) and can compress responses by setting
+``compression='gzip'`` when instantiating :class:`grpclib.server.Server`. The
+server will only compress responses when the client advertises support for the
+chosen algorithm.
+
 Installation
 ~~~~~~~~~~~~
 

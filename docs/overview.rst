@@ -32,6 +32,18 @@ frame size setting and message size. Messages are encoded using simple format:
 prefix + data. Prefix contains length of the data and compression flag. You
 can learn gRPC wire protocol in more details here: `gRPC format`_.
 
+Compression
+~~~~~~~~~~~
+
+``grpclib`` follows the gRPC compression negotiation rules. Clients can enable
+gzip for outbound messages by passing ``compression='gzip'`` when constructing
+:class:`grpclib.client.Channel`. The ``accept_encoding`` parameter controls
+which encodings the client is willing to accept in server responses (``identity``
+is always allowed). Servers automatically decode gzip-compressed requests and
+may compress responses by passing ``compression='gzip'`` to
+:class:`grpclib.server.Server`. A server only compresses responses when the
+client advertises support through the ``grpc-accept-encoding`` header.
+
 gRPC has 4 method types: unary-unary, unary-stream (e.g. download),
 stream-unary (e.g. upload), stream-stream. They are all the same, the only
 difference is how many messages are sent in each direction: exactly one (unary)

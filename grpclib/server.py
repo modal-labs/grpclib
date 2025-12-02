@@ -7,7 +7,8 @@ import warnings
 
 from types import TracebackType
 from typing import TYPE_CHECKING, Optional, Collection, Generic, Type, cast
-from typing import List, Tuple, Dict, Any, Callable, ContextManager, Set
+from typing import List, Tuple, Dict, Any, Callable, ContextManager, Set, Mapping
+from typing import Sequence
 from contextlib import nullcontext
 
 import h2.config
@@ -29,6 +30,16 @@ from .exceptions import GRPCError, ProtocolError, StreamTerminatedError
 from .encoding.base import GRPC_CONTENT_TYPE, CodecBase, StatusDetailsCodecBase
 from .encoding.proto import ProtoCodec, ProtoStatusDetailsCodec
 from .encoding.proto import _googleapis_available
+from .compression import (
+    CompressorBase,
+    CompressionLike,
+    normalize_compression,
+    normalize_compression_names,
+    compression_header,
+    parse_compression_header,
+    get_registered_compressor,
+    IDENTITY,
+)
 
 from ._registry import servers as _servers
 
@@ -84,6 +95,9 @@ class Stream(StreamIterator[_RecvType], Generic[_RecvType, _SendType]):
         dispatch: _DispatchServerEvents,
         deadline: Optional[Deadline] = None,
         user_agent: Optional[str] = None,
+        request_compressor: Optional[CompressorBase] = None,
+        response_compressor: Optional[CompressorBase] = None,
+        accept_encoding_header: Optional[str] = None,
     ):
         self._stream = stream
         self._method_name = method_name
@@ -102,6 +116,21 @@ class Stream(StreamIterator[_RecvType], Generic[_RecvType, _SendType]):
         self.user_agent = user_agent
         #: Connection's peer info of type :py:class:`~grpclib.protocol.Peer`
         self.peer = self._stream.connection.get_peer()
+        self._recv_compressor = request_compressor
+        self._send_compressor = response_compressor
+        self._accept_encoding_header = accept_encoding_header
+
+    def _append_compression_headers(self, headers: _Headers) -> None:
+        if self._send_compressor is not None:
+            headers.append((
+                'grpc-encoding',
+                self._send_compressor.__grpc_encoding__,
+            ))
+        if self._accept_encoding_header is not None:
+            headers.append((
+                'grpc-accept-encoding',
+                self._accept_encoding_header,
+            ))
 
     @property
     def _content_type(self) -> str:
@@ -133,7 +162,12 @@ class Stream(StreamIterator[_RecvType], Generic[_RecvType, _SendType]):
 
         :returns: message
         """
-        message = await recv_message(self._stream, self._codec, self._recv_type)
+        message = await recv_message(
+            self._stream,
+            self._codec,
+            self._recv_type,
+            compressor=self._recv_compressor,
+        )
         if message is not None:
             message, = await self._dispatch.recv_message(message)
             self._messages_received += 1
@@ -169,6 +203,7 @@ class Stream(StreamIterator[_RecvType], Generic[_RecvType, _SendType]):
             (':status', '200'),
             ('content-type', self._content_type),
         ]
+        self._append_compression_headers(headers)
         metadata = MultiDict(metadata or ())
         metadata, = await self._dispatch.send_initial_metadata(metadata)
         headers.extend(encode_metadata(cast(_Metadata, metadata)))
@@ -193,7 +228,13 @@ class Stream(StreamIterator[_RecvType], Generic[_RecvType, _SendType]):
                 raise ProtocolError('Message was already sent')
 
         message, = await self._dispatch.send_message(message)
-        await send_message(self._stream, self._codec, message, self._send_type)
+        await send_message(
+            self._stream,
+            self._codec,
+            message,
+            self._send_type,
+            compressor=self._send_compressor,
+        )
         self._send_message_done = True
         self._messages_sent += 1
         self._stream.connection.messages_sent += 1
@@ -240,6 +281,7 @@ class Stream(StreamIterator[_RecvType], Generic[_RecvType, _SendType]):
                 (':status', '200'),
                 ('content-type', self._content_type),
             ]
+            self._append_compression_headers(headers)
 
         headers.append(('grpc-status', str(status.value)))
         if status_message is not None:
@@ -373,6 +415,10 @@ async def request_handler(
     status_details_codec: Optional[StatusDetailsCodecBase],
     dispatch: _DispatchServerEvents,
     release_stream: Callable[[], Any],
+    *,
+    compression: Optional[CompressorBase],
+    supported_encodings: Mapping[str, Optional[CompressorBase]],
+    accept_encoding_header: Optional[str],
 ) -> None:
     try:
         headers_map = dict(headers)
@@ -402,6 +448,25 @@ async def request_handler(
                          'Required "te: trailers" header is missing')
             return
 
+        request_encoding = headers_map.get('grpc-encoding', IDENTITY)
+        try:
+            request_compressor = supported_encodings[
+                request_encoding.lower()
+            ]
+        except KeyError:
+            await _abort(_stream, 200, Status.UNIMPLEMENTED,
+                         'Unsupported grpc-encoding header: {}'
+                         .format(request_encoding))
+            return
+
+        client_accept = parse_compression_header(
+            headers_map.get('grpc-accept-encoding')
+        )
+        response_compressor = None
+        if compression is not None:
+            if compression.__grpc_encoding__ in client_accept:
+                response_compressor = compression
+
         method_name = headers_map[':path']
         method = mapping.get(method_name)
         if method is None:
@@ -424,6 +489,9 @@ async def request_handler(
             method.request_type, method.reply_type,
             codec=codec, status_details_codec=status_details_codec,
             dispatch=dispatch, deadline=deadline, user_agent=user_agent,
+            request_compressor=request_compressor,
+            response_compressor=response_compressor,
+            accept_encoding_header=accept_encoding_header,
         ) as stream:
             deadline_wrapper: 'ContextManager[Any]'
             if deadline is None:
@@ -504,11 +572,17 @@ class Handler(_GC, AbstractHandler):
         codec: CodecBase,
         status_details_codec: Optional[StatusDetailsCodecBase],
         dispatch: _DispatchServerEvents,
+        compression: Optional[CompressorBase],
+        supported_encodings: Mapping[str, Optional[CompressorBase]],
+        accept_encoding_header: Optional[str],
     ) -> None:
         self.mapping = mapping
         self.codec = codec
         self.status_details_codec = status_details_codec
         self.dispatch = dispatch
+        self._compression = compression
+        self._supported_encodings = supported_encodings
+        self._accept_encoding_header = accept_encoding_header
         self.loop = asyncio.get_event_loop()
         self._tasks: Dict['protocol.Stream', 'asyncio.Task[None]'] = {}
         self._cancelled: Set['asyncio.Task[None]'] = set()
@@ -529,6 +603,9 @@ class Handler(_GC, AbstractHandler):
         self._tasks[stream] = self.loop.create_task(request_handler(
             self.mapping, stream, headers, self.codec,
             self.status_details_codec, self.dispatch, release_stream,
+            compression=self._compression,
+            supported_encodings=self._supported_encodings,
+            accept_encoding_header=self._accept_encoding_header,
         ))
 
     def cancel(self, stream: 'protocol.Stream') -> None:
@@ -578,6 +655,8 @@ class Server(_GC):
         loop: Optional[asyncio.AbstractEventLoop] = None,
         codec: Optional[CodecBase] = None,
         status_details_codec: Optional[StatusDetailsCodecBase] = None,
+        compression: Optional[CompressionLike] = None,
+        accept_encoding: Optional[Sequence[CompressionLike]] = None,
         config: Optional[Configuration] = None,
     ) -> None:
         """
@@ -591,6 +670,13 @@ class Server(_GC):
         :param status_details_codec: instance of a status details codec to
             encode error details in a trailing metadata, if omitted
             ``ProtoStatusDetailsCodec`` is used by default
+
+        :param compression: preferred compression algorithm for outbound
+            responses, e.g. ``"gzip"``.
+
+        :param accept_encoding: sequence of compression algorithms the server
+            is able to decompress for incoming requests. ``identity`` is always
+            implied.
         """
         if loop:
             warnings.warn("The loop argument is deprecated and scheduled "
@@ -611,6 +697,17 @@ class Server(_GC):
 
         self._codec = codec
         self._status_details_codec = status_details_codec
+        self._compression = normalize_compression(compression)
+        accept_names = normalize_compression_names(accept_encoding)
+        self._accept_encoding_header = compression_header(accept_names)
+        self._supported_encodings: Dict[
+            str, Optional[CompressorBase]
+        ] = {}
+        for name in accept_names:
+            if name == IDENTITY:
+                self._supported_encodings[name] = None
+            else:
+                self._supported_encodings[name] = get_registered_compressor(name)
 
         self._h2_config = h2.config.H2Configuration(
             client_side=False,
@@ -640,6 +737,9 @@ class Server(_GC):
         handler = Handler(
             self._mapping, self._codec, self._status_details_codec,
             self.__dispatch__,
+            compression=self._compression,
+            supported_encodings=self._supported_encodings,
+            accept_encoding_header=self._accept_encoding_header,
         )
         self._handlers.add(handler)
         return H2Protocol(handler, self._config, self._h2_config)

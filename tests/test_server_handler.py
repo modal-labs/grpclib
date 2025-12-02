@@ -11,6 +11,7 @@ from grpclib.server import request_handler
 from grpclib.protocol import Connection, EventsProcessor
 from grpclib.exceptions import StreamTerminatedError
 from grpclib.encoding.proto import ProtoCodec
+from grpclib.compression import get_registered_compressor
 
 from stubs import TransportStub, DummyHandler
 from dummy_pb2 import DummyRequest, DummyReply
@@ -22,9 +23,19 @@ def release_stream():
     pass
 
 
+SUPPORTED_ENCODINGS = {
+    'identity': None,
+    'gzip': get_registered_compressor('gzip'),
+}
+ACCEPT_ENCODING_HEADER = 'identity,gzip'
+
+
 async def call_handler(mapping, stream, headers):
     await request_handler(mapping, stream, headers, ProtoCodec(), None,
-                          _DispatchServerEvents(), release_stream)
+                          _DispatchServerEvents(), release_stream,
+                          compression=None,
+                          supported_encodings=SUPPORTED_ENCODINGS,
+                          accept_encoding_header=ACCEPT_ENCODING_HEADER)
 
 
 @pytest.mark.asyncio
@@ -135,6 +146,28 @@ async def test_invalid_grpc_timeout():
     ]
 
 
+@pytest.mark.asyncio
+async def test_unsupported_grpc_encoding_header():
+    stream = H2StreamStub()
+    headers = [
+        (':method', 'POST'),
+        (':path', '/package.Service/Method'),
+        ('te', 'trailers'),
+        ('content-type', 'application/grpc'),
+        ('grpc-encoding', 'snappy'),
+    ]
+    methods = {'/package.Service/Method': object()}
+    await call_handler(methods, stream, headers)
+    assert stream.__events__ == [
+        SendHeaders(headers=[
+            (':status', '200'),
+            ('grpc-status', '12'),  # UNIMPLEMENTED
+            ('grpc-message', 'Unsupported grpc-encoding header: snappy'),
+        ], end_stream=True),
+        Reset(ErrorCodes.NO_ERROR),
+    ]
+
+
 async def _slow_handler(_):
     await asyncio.sleep(1)
 
@@ -184,6 +217,7 @@ async def test_deadline(
         SendHeaders(headers=[
             (':status', '200'),
             ('content-type', 'application/grpc+proto'),
+            ('grpc-accept-encoding', 'identity,gzip'),
             ('grpc-status', str(Status.DEADLINE_EXCEEDED.value)),
         ], end_stream=True),
         Reset(ErrorCodes.NO_ERROR),

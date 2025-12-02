@@ -14,6 +14,7 @@ from grpclib.encoding.proto import ProtoCodec
 from conn import ClientStream, ClientServer, ServerStream
 from conn import grpc_encode, grpc_decode
 from dummy_pb2 import DummyRequest
+from grpclib.compression import get_registered_compressor
 
 
 class JSONCodec(CodecBase):
@@ -53,6 +54,13 @@ class PingServiceStub:
             None,
             None,
         )
+
+
+SUPPORTED_ENCODINGS = {
+    'identity': None,
+    'gzip': get_registered_compressor('gzip'),
+}
+ACCEPT_ENCODING_HEADER = 'identity,gzip'
 
 
 @pytest.mark.asyncio
@@ -155,6 +163,9 @@ async def test_server_receive_json():
         None,
         _DispatchServerEvents(),
         lambda: None,
+        compression=None,
+        supported_encodings=SUPPORTED_ENCODINGS,
+        accept_encoding_header=ACCEPT_ENCODING_HEADER,
     )
     response_received, data_received, trailers_received, _ = \
         ss.server_conn.to_client_transport.events()
@@ -190,6 +201,9 @@ async def test_server_receive_invalid():
         None,
         _DispatchServerEvents(),
         lambda: None,
+        compression=None,
+        supported_encodings=SUPPORTED_ENCODINGS,
+        accept_encoding_header=ACCEPT_ENCODING_HEADER,
     )
     response_received, _ = ss.server_conn.to_client_transport.events()
 

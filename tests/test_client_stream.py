@@ -1,4 +1,6 @@
 import asyncio
+import gzip
+import struct
 
 from unittest.mock import Mock
 
@@ -7,7 +9,7 @@ import async_timeout
 import pytest_asyncio
 
 from faker import Faker
-from h2.events import StreamReset, StreamEnded
+from h2.events import StreamReset, StreamEnded, RequestReceived, DataReceived
 from multidict import MultiDict
 from h2.settings import SettingCodes
 
@@ -65,6 +67,93 @@ async def test_unary_unary(cs: ClientStream):
         cs.client_conn.server_flush()
 
         assert await stream.recv_message() == DummyReply(value='pong')
+
+
+@pytest.mark.asyncio
+async def test_request_compression_headers():
+    cs = ClientStream(
+        send_type=DummyRequest,
+        recv_type=DummyReply,
+        channel_kwargs={'compression': 'gzip'},
+    )
+    async with cs.client_stream as stream:
+        await stream.send_message(DummyRequest(value='ping'), end=True)
+
+        events = cs.client_conn.to_server_transport.events()
+        request_event = next(
+            event for event in events if isinstance(event, RequestReceived)
+        )
+        headers = dict(request_event.headers)
+        assert headers['grpc-encoding'] == 'gzip'
+        assert headers['grpc-accept-encoding'] == 'identity,gzip'
+
+        data_event = next(
+            event for event in events if isinstance(event, DataReceived)
+        )
+        assert data_event.data[:1] == b'\x01'
+        length = struct.unpack('>I', data_event.data[1:5])[0]
+        payload = data_event.data[5:5 + length]
+        assert gzip.decompress(payload) == DummyRequest(
+            value='ping',
+        ).SerializeToString()
+
+
+@pytest.mark.asyncio
+async def test_recv_compressed_message(cs: ClientStream):
+    async with cs.client_stream as stream:
+        await stream.send_message(DummyRequest(value='ping'))
+
+        events = cs.client_conn.to_server_transport.events()
+        stream_id = events[-1].stream_id
+
+        cs.client_conn.server_h2c.send_headers(
+            stream_id,
+            [
+                (':status', '200'),
+                ('content-type', 'application/grpc+proto'),
+                ('grpc-encoding', 'gzip'),
+            ],
+        )
+        compressed = gzip.compress(DummyReply(value='pong').SerializeToString())
+        frame = (
+            struct.pack('?', True)
+            + struct.pack('>I', len(compressed))
+            + compressed
+        )
+        cs.client_conn.server_h2c.send_data(stream_id, frame)
+        cs.client_conn.server_h2c.send_headers(
+            stream_id,
+            [('grpc-status', str(Status.OK.value))],
+            end_stream=True,
+        )
+        cs.client_conn.server_flush()
+
+        await stream.recv_initial_metadata()
+        reply = await stream.recv_message()
+        assert reply == DummyReply(value='pong')
+
+
+@pytest.mark.asyncio
+async def test_unsupported_response_compression(cs: ClientStream):
+    async with cs.client_stream as stream:
+        await stream.send_request()
+
+        events = cs.client_conn.to_server_transport.events()
+        stream_id = events[-1].stream_id
+        cs.client_conn.server_h2c.send_headers(
+            stream_id,
+            [
+                (':status', '200'),
+                ('content-type', 'application/grpc+proto'),
+                ('grpc-encoding', 'fake'),
+            ],
+            end_stream=True,
+        )
+        cs.client_conn.server_flush()
+
+        with pytest.raises(GRPCError) as exc:
+            await stream.recv_initial_metadata()
+        assert exc.value.status is Status.UNIMPLEMENTED
 
 
 @pytest.mark.asyncio

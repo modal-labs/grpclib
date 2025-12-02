@@ -60,10 +60,12 @@ class ClientStream:
                  path='/foo/bar', codec=ProtoCodec(),
                  cardinality=Cardinality.UNARY_UNARY,
                  connect_time=None,
-                 timeout=None, deadline=None, metadata=None):
+                 timeout=None, deadline=None, metadata=None,
+                 channel_kwargs=None):
         self.client_conn = client_conn or ClientConn()
 
-        channel = client.Channel(port=-1, codec=codec)
+        channel_kwargs = channel_kwargs or {}
+        channel = client.Channel(port=-1, codec=codec, **channel_kwargs)
         self.client_stream = channel.request(
             path, cardinality, send_type, recv_type,
             timeout=timeout, deadline=deadline, metadata=metadata,
@@ -145,11 +147,13 @@ class ClientServer:
     channel = None
 
     def __init__(self, handler_cls, stub_cls, *, codec=None,
-                 config=None):
+                 config=None, server_kwargs=None, channel_kwargs=None):
         self.handler_cls = handler_cls
         self.stub_cls = stub_cls
         self.codec = codec
         self.config = config
+        self.server_kwargs = dict(server_kwargs or {})
+        self.channel_kwargs = dict(channel_kwargs or {})
 
     async def __aenter__(self):
         host = '127.0.0.1'
@@ -158,11 +162,20 @@ class ClientServer:
             _, port = s.getsockname()
 
         handler = self.handler_cls()
-        self.server = server.Server([handler], codec=self.codec)
+        self.server = server.Server(
+            [handler],
+            codec=self.codec,
+            **self.server_kwargs,
+        )
         await self.server.start(host, port)
 
-        self.channel = client.Channel(host, port, codec=self.codec,
-                                      config=self.config)
+        self.channel = client.Channel(
+            host,
+            port,
+            codec=self.codec,
+            config=self.config,
+            **self.channel_kwargs,
+        )
         stub = self.stub_cls(self.channel)
         return handler, stub
 

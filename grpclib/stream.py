@@ -6,6 +6,7 @@ from typing import Type, TypeVar, Optional, AsyncIterator, TYPE_CHECKING, cast
 if TYPE_CHECKING:
     from .protocol import Stream
     from .encoding.base import CodecBase
+    from .compression import CompressorBase
 
 
 _SendType = TypeVar('_SendType')
@@ -16,6 +17,8 @@ async def recv_message(
     stream: 'Stream',
     codec: 'CodecBase',
     message_type: Type[_RecvType],
+    *,
+    compressor: Optional['CompressorBase'] = None,
 ) -> Optional[_RecvType]:
     meta = await stream.recv_data(5)
     if not meta:
@@ -23,7 +26,10 @@ async def recv_message(
 
     compressed_flag = struct.unpack('?', meta[:1])[0]
     if compressed_flag:
-        raise NotImplementedError('Compression not implemented')
+        if compressor is None:
+            raise RuntimeError('Compressed message received without a '
+                               'configured compressor')
+        message_bin = compressor.decompress(message_bin)
 
     message_len = struct.unpack('>I', meta[1:])[0]
     message_bin = await stream.recv_data(message_len)
@@ -39,12 +45,19 @@ async def send_message(
     message: _SendType,
     message_type: Type[_SendType],
     *,
+    compressor: Optional['CompressorBase'] = None,
     end: bool = False,
 ) -> None:
     reply_bin = codec.encode(message, message_type)
-    reply_data = (struct.pack('?', False)
-                  + struct.pack('>I', len(reply_bin))
-                  + reply_bin)
+    if compressor is not None:
+        payload = compressor.compress(reply_bin)
+        compressed_flag = True
+    else:
+        payload = reply_bin
+        compressed_flag = False
+    reply_data = (struct.pack('?', compressed_flag)
+                  + struct.pack('>I', len(payload))
+                  + payload)
     await stream.send_data(reply_data, end_stream=end)
 
 
